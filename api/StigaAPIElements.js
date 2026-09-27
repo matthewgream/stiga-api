@@ -508,6 +508,7 @@ const ROBOT_STATUS_INFO_CODES = {
     // 0x019e: 'UNKNOWN_019E', // 3/1/1 (414)
     0x01a2: 'LID_SENSOR', // 2/1/1 (418)
     0x01a9: 'RAIN_SENSOR', // 3/1/1 (425)
+    0x01ae: 'ROBOT_ROLLOVER', // 2/1/1 (430) confirmed 2026-09-27 vs app "Robot rollover" (softens to same)
     0x01b0: 'LIFT_SENSOR', // 2/1/1 (432)
     0x01b1: 'BUMP_SENSOR', // 2/1/1 (433)
     0x01b2: 'SLOPE_SENSOR', // 2/1/1 (434)
@@ -1046,12 +1047,12 @@ function decodeScheduleTimes(bytes) {
 function encodeScheduleDay(daySchedule) {
     const bytes = Array.from({ length: 6 }).fill(0); // 6 bytes per day = 48 half-hour slots
     if (daySchedule.bitmap) {
-        for (let slot = 0; slot < daySchedule.bitmap.length && slot < 48; slot++) if (daySchedule.bitmap[slot]) bytes[Math.floor(slot / 8)] |= 1 << slot % 8;
+        for (let slot = 0; slot < daySchedule.bitmap.length && slot < 48; slot++) if (daySchedule.bitmap[slot]) bytes[Math.floor(slot / 8)] |= 1 << (slot % 8);
     } else if (daySchedule.timeBlocks)
         for (const block of daySchedule.timeBlocks) {
             const startSlot = block.startSlot || block.startTime.hour * 2 + (block.startTime.minute >= 30 ? 1 : 0),
                 endSlot = block.endSlot || block.endTime.hour * 2 + (block.endTime.minute >= 30 ? 1 : 0) - 1;
-            for (let slot = startSlot; slot <= endSlot && slot < 48; slot++) bytes[Math.floor(slot / 8)] |= 1 << slot % 8;
+            for (let slot = startSlot; slot <= endSlot && slot < 48; slot++) bytes[Math.floor(slot / 8)] |= 1 << (slot % 8);
         }
     return Buffer.from(bytes);
 }

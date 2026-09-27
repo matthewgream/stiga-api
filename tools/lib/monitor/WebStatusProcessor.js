@@ -2434,12 +2434,14 @@ function fmt(v,dash){ return (v === null || v === undefined || v === '') ? (dash
 //   KEEP_UPPER  — whole-token critical labels that stay all caps (ERROR).
 //   ACRONYMS    — sub-tokens (between underscores) that keep their capitalisation when
 //                 softened, so "GPS_SEARCHING" -> "GPS searching" not "Gps searching".
-// Applied narrowly at known enum-rendering sites only (status box header).
+// Applied narrowly at known enum-rendering sites only (status box header). The (?<![0-9A-Za-z])
+// guard stops it title-casing the tail of a hex literal — the UNKNOWN(0x1AE) sentinel would
+// otherwise render as "0x1Ae" (the AE glued to 0x1 gets matched as its own word).
 function soften(s){
   if(s === null || s === undefined) return s;
   var KEEP_UPPER = { ERROR: 1 };
   var ACRONYMS = { GPS: 1, RTK: 1, GNSS: 1, MQTT: 1, RSSI: 1, LED: 1, MAC: 1, API: 1 };
-  return String(s).replace(/[A-Z][A-Z0-9_]*/g, function(m){
+  return String(s).replace(/(?<![0-9A-Za-z])[A-Z][A-Z0-9_]*/g, function(m){
     if(KEEP_UPPER[m]) return m;
     var parts = m.split('_').map(function(part, i){
       if(ACRONYMS[part]) return part;
