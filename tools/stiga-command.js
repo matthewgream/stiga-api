@@ -803,15 +803,25 @@ commandRegister('status', {
         '  operation - Operational status (type, flag)',
         '  location  - GPS/RTK location status',
         '  network   - Network connectivity status',
+        '',
+        'Cloud status types:',
+        '  hibernated - winter-hibernation (robot offline and unavailable)',
     ],
     examples: ['stiga-command --robot status', 'stiga-command --robot status battery,operation', 'stiga-command --base status'],
     execute: async (options, context) => {
         const { target, params, device, base, connectors } = context;
         if (target === 'both' || target === 'robot') {
-            await connectToRobot(device, connectors);
-            if (params.length === 0) {
+            const hibernated = (await device.getHibernated()).value === true;
+            display.text('Cloud status:');
+            display.text(`  Hibernated: ${hibernated ? 'yes' : 'no'}`);
+            display.json({ source: 'cloud', kind: 'status', value: { hibernated } });
+            display.text('Robot status:');
+            if (hibernated) {
+                display.text(`  (not available, robot hibernated and offline)`);
+                display.json({ source: 'robot', kind: 'status', skipped: 'hibernated', value: null });
+            } else if (params.length === 0) {
+                await connectToRobot(device, connectors);
                 const status = await device.getStatusAll({ refresh: 'force' });
-                display.text('Robot Status:');
                 if (status.operation) display.text(`  Operation: ${formatOperationStatus(status.operation)}`);
                 if (status.battery) display.text(`  Battery: ${status.battery.toString()}`);
                 if (status.mowing) display.text(`  Mowing: ${status.mowing.toString()}`);
@@ -822,7 +832,8 @@ commandRegister('status', {
                     kind: 'status',
                     value: { operation: status.operation, battery: status.battery, mowing: status.mowing, location: status.location, network: status.network },
                 });
-            } else
+            } else {
+                await connectToRobot(device, connectors);
                 for (const type of params[0].split(','))
                     switch (type.trim().toLowerCase()) {
                         case 'operation':
@@ -853,12 +864,13 @@ commandRegister('status', {
                         default:
                             display.text(`Unknown status type: ${type}`);
                     }
+            }
         }
         if (target === 'both' || target === 'base') {
-            await connectToBase(base, connectors);
             if (params.length === 0) {
+                display.text('Base status:');
+                await connectToBase(base, connectors);
                 const status = await base.getStatusAll({ refresh: 'force' });
-                display.text('Base Status:');
                 if (status.operation) display.text(`  Operation: type=${status.operation.type}, flag=${status.operation.flag}`);
                 if (status.location) display.text(`  Location: ${status.location.toString()}`);
                 if (status.network) display.text(`  Network: ${status.network.toString()}`);
@@ -867,7 +879,8 @@ commandRegister('status', {
                     kind: 'status',
                     value: { operation: status.operation, location: status.location, network: status.network },
                 });
-            } else
+            } else {
+                await connectToBase(base, connectors);
                 for (const type of params[0].split(','))
                     switch (type.trim().toLowerCase()) {
                         case 'operation':
@@ -888,6 +901,7 @@ commandRegister('status', {
                         default:
                             display.text(`Unknown status type for base: ${type}`);
                     }
+            }
         }
     },
 });

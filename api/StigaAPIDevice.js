@@ -107,6 +107,9 @@ class StigaAPIDevice extends StigaAPIComponent {
     async getAutoUpdate(options = {}) {
         return this._dataGet('autoUpdate', options);
     }
+    async getHibernated(options = {}) {
+        return this._dataGet('hibernated', options);
+    }
     async getCloudSettingsRaw(options = {}) {
         return this._dataGet('cloudSettingsRaw', options);
     }
@@ -242,6 +245,7 @@ class StigaAPIDevice extends StigaAPIComponent {
         if ((value = data.getTotalWorkTime()) !== undefined) this._dataUpdate('totalWorkTime', value, name);
         if ((value = data.getLastPosition()) !== undefined) this._dataUpdate('lastPosition', value, name);
         if ((value = data.getAutoUpdate()) !== undefined) this._dataUpdate('autoUpdate', value, name);
+        if ((value = data.getHibernated()) !== undefined) this._dataUpdate('hibernated', value, name);
         if ((value = data.getSettings()) !== undefined) this._dataUpdate('cloudSettingsRaw', value, name);
     }
     _dataUpdate(key, value, source) {
