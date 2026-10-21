@@ -148,6 +148,7 @@ const SUMMARY_STALE_MS = 120 * 1000; // /api/summary 'online' flag flips false o
 const NOTIF_POLL_MS_UNDOCKED = 60 * 1000; // notifications poll interval when robot is active
 const NOTIF_POLL_MS_DOCKED = 5 * 60 * 1000; // notifications poll interval when robot is parked
 const SETTINGS_LOG_CACHE_MAX = 50; // rolling server cache of recent global-settings changes surfaced by the ?settingsLog kiosk panel
+const HIBERNATE_POLL_MS = 30 * 60 * 1000; // re-poll the cloud garage for the winter-hibernation flag (robot goes offline when hibernated, so MQTT can't report it); seasonal, so 30 min is ample
 const SCHEDULE_TIMEZONE_DEFAULT = 'Europe/Stockholm'; // garden tz fallback if not configured
 const PERSIST_DEFAULT_DIR = '/dev/shm';
 const PERSIST_INTERVAL_MS = 60 * 1000; // flush cached crumbs to disk every minute when persistence is enabled
@@ -515,6 +516,7 @@ class WebStatusProcessor {
         this.notifications = [];
         this.cloudServer = undefined;
         this.notificationsTimer = undefined;
+        this.hibernateTimer = undefined;
         this.poller = options.poller;
 
         // crumb cache: always on (in-memory). Persistence to disk is opt-in via --persist; when
@@ -650,7 +652,10 @@ class WebStatusProcessor {
         }
 
         this._loadPerimeters()
-            .then(() => this._startNotificationPoll())
+            .then(() => {
+                this._startNotificationPoll();
+                this._startHibernatePoll();
+            })
             .catch((e) => this.logger(`WebStatus: cloud features unavailable (${e.message})`));
 
         this.logger(`WebStatus started on port ${this.port}`);
@@ -661,6 +666,10 @@ class WebStatusProcessor {
         if (this.notificationsTimer) {
             clearTimeout(this.notificationsTimer);
             this.notificationsTimer = undefined;
+        }
+        if (this.hibernateTimer) {
+            clearTimeout(this.hibernateTimer);
+            this.hibernateTimer = undefined;
         }
         if (this.persistanceTimer) {
             clearInterval(this.persistanceTimer);
@@ -838,9 +847,11 @@ class WebStatusProcessor {
         try {
             this.perimeters = undefined;
             this._perimMetres = undefined; // invalidate the projected-metre cache; rebuilt on next violation check
-            await this._loadPerimeters(); // perimeters incl. per-zone settings (cloud)
+            await this._loadPerimeters(); // perimeters incl. per-zone settings (cloud); also re-seeds hibernated
             if (this.notificationsTimer) clearTimeout(this.notificationsTimer);
             this._startNotificationPoll(); // notifications (cloud)
+            if (this.hibernateTimer) clearTimeout(this.hibernateTimer);
+            this._startHibernatePoll(); // hibernation flag (cloud)
             // force a fresh global-settings push from the robot (MQTT) so the settings panel re-syncs too
             if (this.connection?.isConnected()) this.connection.publish(`${this.connection.getRobotMac()}/CMD_ROBOT`, elements.encodeRobotCommand(elements.ROBOT_COMMAND_IDS.SETTINGS_REQUEST), { qos: 2 });
             res.json({ ok: true });
@@ -1343,17 +1354,21 @@ class WebStatusProcessor {
         const stamps = [r.updatedStatus, r.updatedPosition, b.updatedStatus].map((s) => (s ? Date.parse(s) : 0));
         const freshest = Math.max(0, ...stamps);
         const type = (r.statusType || '').toUpperCase();
-        const active = ['MOWING', 'CUTTING_BORDER', 'REACHING_FIRST_POINT', 'NAVIGATING_TO_AREA', 'PLANNING_ONGOING', 'GOING_HOME'].includes(type);
-        const errored = type === 'ERROR' || type === 'BLOCKED' || type === 'LID_OPEN' || Boolean(r.interventionRequired) || /error|fault|stuck|blocked|fail|trapped/iu.test(r.statusText || '');
+        // Winter hibernation (cloud flag) trumps the stale MQTT view: the robot is offline, not active or
+        // errored, and its last status/position are last-known rather than current.
+        const hibernated = Boolean(r.hibernated);
+        const active = !hibernated && ['MOWING', 'CUTTING_BORDER', 'REACHING_FIRST_POINT', 'NAVIGATING_TO_AREA', 'PLANNING_ONGOING', 'GOING_HOME'].includes(type);
+        const errored = !hibernated && (type === 'ERROR' || type === 'BLOCKED' || type === 'LID_OPEN' || Boolean(r.interventionRequired) || /error|fault|stuck|blocked|fail|trapped/iu.test(r.statusText || ''));
         return {
             schema: 'stiga-summary/1',
             generated: new Date().toISOString(),
-            online: freshest > 0 && now - freshest < SUMMARY_STALE_MS,
+            online: !hibernated && freshest > 0 && now - freshest < SUMMARY_STALE_MS,
             age_seconds: freshest > 0 ? Math.round((now - freshest) / 1000) : null,
             robot: {
                 name: r.name ?? null,
                 mac: r.mac ?? null,
-                status: r.statusType ?? null,
+                hibernated,
+                status: hibernated ? 'HIBERNATED' : (r.statusType ?? null),
                 status_detail: r.statusMessage || r.statusText || null,
                 status_note: r.statusNote ?? null,
                 docked: r.docked ?? null,
@@ -1416,6 +1431,11 @@ class WebStatusProcessor {
         if (deviceName) this.state.robot.name = deviceName;
         // Cloud-only settings (from the garage, not MQTT) for the settings panel. Only the supported ones.
         this.state.robot.cloudSettings = { autoUpdate: (await device.getAutoUpdate())?.value };
+        // Winter hibernation is a CLOUD state (the robot goes offline when hibernated, so MQTT can't report
+        // it). Seed it here; a slow timer (_startHibernatePoll) keeps it current without a full perimeter reload.
+        this.state.robot.hibernated = (await device.getHibernated())?.value === true;
+        // NB: the cloud's last_position is unreliable (observed well outside the perimeter), so we do NOT seed
+        // the robot position from it. With no MQTT position the client shows no robot marker and centres on the base.
         const perimeters = new StigaAPIPerimeters(server, device);
         if (!(await perimeters.load())) throw new Error('perimeter load failed');
 
@@ -1496,6 +1516,26 @@ class WebStatusProcessor {
             };
             tick();
         }
+    }
+
+    // Slow poll of the cloud garage for the winter-hibernation flag. It's a single /api/garage GET, and
+    // hibernation is a seasonal action, so HIBERNATE_POLL_MS (5 min) is ample. Read straight off the raw
+    // DeviceData (synchronous) rather than the async device connector — we only want the one boolean.
+    _startHibernatePoll() {
+        if (!this.cloudServer) return;
+        const tick = async () => {
+            try {
+                const garage = new StigaAPIGarage(this.cloudServer);
+                if (await garage.load()) {
+                    const dd = garage.devicesData.find((d) => d.getMacAddress() === this.connection.getRobotMac()) || garage.devicesData[0];
+                    if (dd) this.state.robot.hibernated = dd.getHibernated() === true;
+                }
+            } catch (e) {
+                this.logger(`WebStatus: hibernate poll failed (${e.message})`);
+            }
+            this.hibernateTimer = setTimeout(tick, HIBERNATE_POLL_MS);
+        };
+        this.hibernateTimer = setTimeout(tick, HIBERNATE_POLL_MS); // first reading already seeded by _loadPerimeters
     }
 
     //
@@ -1685,6 +1725,9 @@ body.kiosk .boxclose, body.kiosk .ndismiss{display:none}
 #statusbox h1 .linktag.online{background:#34a853}
 #statusbox h1 .linktag.stale{background:#fbbc04;color:#202124}
 #statusbox h1 .linktag.offline{background:#ea4335}
+#statusbox h1 .linktag.hibernated{background:#9aa0a6}
+/* hibernated: the control buttons are greyed and inert (nothing to act on while the robot is asleep) */
+#statusbox .tracks.hib .btn,#statusbox .tracks.hib .btngroup{opacity:.4;pointer-events:none}
 #statusbox .zonelast{font-size:11px;color:#5f6368;text-align:right;cursor:default;padding:1px 0;font-weight:500}
 #statusbox .zonelast:hover{color:#202124}
 #zonepanel,#schedpanel{position:absolute;z-index:6;background:rgba(255,255,255,.98);border-radius:8px;
@@ -2775,9 +2818,19 @@ function refresh(){
           b.extend(pos);
           map.fitBounds(b, 90);
         }
+      } else {
+        // No robot position (e.g. hibernated after a monitor restart; the cloud last_position is unreliable so
+        // we don't substitute it): hide the robot marker/arrow and centre on the base station instead.
+        if(robotMarker && robotMarker.map) robotMarker.map = null;
+        if(robotArrowMarker && robotArrowMarker.map) robotArrowMarker.map = null;
+        if(robotArrow) robotArrow.style.display = 'none';
+        if(followMode && typeof CONFIG.baseLat === 'number' && typeof CONFIG.baseLng === 'number')
+          map.panTo(followTarget({ lat: CONFIG.baseLat, lng: CONFIG.baseLng }));
       }
       recordCrumb();
       noteSettingsForDirty();
+      // Hibernated (cloud flag): collapse the live panels — there's nothing to action while the robot is asleep.
+      if(r.hibernated){ notifBoxClosed = true; settingsOpen = false; renderNotifBox(); }
       renderStatusBox();
       renderCommandBox();
       renderSettingsBox();
@@ -2790,6 +2843,7 @@ function refresh(){
 
 function robotColor(r){
   if(!r) return '#9aa0a6';
+  if(r.hibernated) return '#9aa0a6'; // winter hibernation → grey (marker stays as the last-known position, greyed/stale)
   if(r.statusText && /error|fault|stuck|blocked|fail/i.test(r.statusText)) return '#ea4335';
   if(r.docked) return '#1a73e8';
   var t = (r.statusType || '').toUpperCase();
@@ -3172,6 +3226,7 @@ function formatScheduleSummary(){
 // MQTT link health, derived from the freshest update timestamp across both endpoints.
 // Returned as a {cls,label} pair so it can render inline in the status-box title row.
 function linkState(){
+  if(state && state.robot && state.robot.hibernated) return { cls: 'hibernated', label: 'HIBERNATED' };
   var ages = [];
   if(state && state.robot){
     if(state.robot.updatedStatus) ages.push(Date.now() - new Date(state.robot.updatedStatus).getTime());
@@ -3649,25 +3704,26 @@ function renderStatusBox(){
   var box = document.getElementById('statusbox');
   if(!state){ box.innerHTML = '<div class="muted">connecting…</div>'; return; }
   var r = state.robot;
-  var place = r.docked === true ? 'Docked' : (r.docked === false ? 'Out' : '-');
+  var hib = !!r.hibernated; // winter hibernation (cloud flag): robot is offline, so State→Hibernated and every live field below is dashed out / last-known
+  var place = hib ? 'Hibernated' : (r.docked === true ? 'Docked' : (r.docked === false ? 'Out' : '-'));
   // Prefer the human override (e.g. "GPS_SEARCHING", "STUCK") when present, else fall back
   // to the raw statusType — both are enum-style so soften() handles them uniformly (and the
   // SOFTEN_ACRONYMS list ensures GPS/RTK/etc keep their caps). Raw type stays in r.statusType
   // for color and active-state logic to key off unchanged.
-  var op = fmt(soften(r.statusMessage || r.statusType));
-  if(r.statusNote) op += ' (' + esc(r.statusNote) + ')'; // consequence note, e.g. High grass (going home)
-  if(r.statusText) op += ' · ' + soften(r.statusText);
-  var batt = r.battery ? (r.battery.charge + '%') : '-';
-  var sched = formatScheduleSummary();
+  var op = hib ? '-' : fmt(soften(r.statusMessage || r.statusType));
+  if(!hib && r.statusNote) op += ' (' + esc(r.statusNote) + ')'; // consequence note, e.g. High grass (going home)
+  if(!hib && r.statusText) op += ' · ' + soften(r.statusText);
+  var batt = hib ? '-' : (r.battery ? (r.battery.charge + '%') : '-');
+  var sched = hib ? '-' : formatScheduleSummary();
   var schedRow = '<div class="row"><span class="k">Schedule</span><span class="v sched-trigger" data-schedpanel="1">' + esc(sched) + '</span></div>';
   var mow = '-';
-  if(r.mowing) mow = zoneLabel(r.mowing.zone) + ' ' + fmt(r.mowing.zoneCompleted,0) + '% · garden ' + fmt(r.mowing.gardenCompleted,0) + '%';
+  if(!hib && r.mowing) mow = zoneLabel(r.mowing.zone) + ' ' + fmt(r.mowing.zoneCompleted,0) + '% · garden ' + fmt(r.mowing.gardenCompleted,0) + '%';
   // The mowing STRATEGY [18][4] as a single label-less sub-line of Mowing (always shown when present):
   //   <progress>/<maximum> · <±orientation>° · <startX,startY> · <unknown1>/<unknown2>
   // Hovering it flashes the cut position on the map (showMowTarget, via attachMowFlashHover). The
   // absolute target lat/lng + heading are intentionally not surfaced. (URL_CONFIG.experimental kept for future use.)
   var tgtRow = '';
-  if(r.mowing && r.mowing.strategy){
+  if(!hib && r.mowing && r.mowing.strategy){
     var s = r.mowing.strategy;
     var parts = [s.cutEffortProgress + '/' + s.cutEffortMaximum + 'ε'];
     if(typeof s.cutDirection === 'number'){ var ori = ((s.cutDirection % 360) + 540) % 360 - 180; parts.push((ori >= 0 ? '+' : '') + Math.round(ori) + '°'); } // normalise to (-180,180]
@@ -3677,7 +3733,7 @@ function renderStatusBox(){
   }
   var zoneLastRow = '';
   var zc = state.zoneCompletions;
-  if(Array.isArray(zc) && zc.length > 0){
+  if(!hib && Array.isArray(zc) && zc.length > 0){
     var latest = zc[0];
     var lmk = zoneTriggerMark(latest.trigger);
     var lcov = zoneCoverageText(latest.coveragePct);
@@ -3710,19 +3766,19 @@ function renderStatusBox(){
     var diagBtn = diagnosticsAvailable() ? '<span class="btn' + (diagOpen ? ' on' : '') + '" onclick="toggleDiagnostics()" title="diagnostics">🔧</span>' : '';
     // perimeters tool row toggle — always shown (no auth/CGI gate)
     var perimBtn = '<span class="btn' + (perimOpen ? ' on' : '') + '" onclick="togglePerimeters()" title="perimeters">🗺️</span>';
-    trk = '<div class="tracks">' + followBtn + refreshBtn + trackGroup + alarmBtn + notifBtn + settingsBtn + diagBtn + perimBtn + '</div>';
+    trk = '<div class="tracks' + (hib ? ' hib' : '') + '">' + followBtn + refreshBtn + trackGroup + alarmBtn + notifBtn + settingsBtn + diagBtn + perimBtn + '</div>';
   }
   // firmware OTA progress qualifies the status while an update runs (from JSON_NOTIFICATION). Expire it if
   // it goes stale (~20s without an update — the robot finished or rebooted mid-flight).
   var fwRow = '';
-  if(r.firmware && r.firmware.updatedAt && (Date.now() - new Date(r.firmware.updatedAt).getTime() < 20000)){
+  if(!hib && r.firmware && r.firmware.updatedAt && (Date.now() - new Date(r.firmware.updatedAt).getTime() < 20000)){
     var fwTxt = r.firmware.phaseName + ((r.firmware.percent !== undefined && r.firmware.percent !== null) ? ' ' + r.firmware.percent + '%' : '');
     fwRow = '<div class="row"><span class="k">Firmware</span><span class="v fwupd">' + esc(fwTxt) + '</span></div>';
   }
   box.innerHTML =
     '<h1><span class="dot" style="background:' + robotColor(r) + '"></span>' + (r.name ? "'" + esc(r.name) + "'" : 'Stiga Robot') + linkTag + '</h1>' +
-    row('State', place) + row('Status', op, r.interventionRequired ? 'alert' : '') + fwRow + row('Battery', batt) + schedRow + row('Mowing', mow) + tgtRow + zoneLastRow +
-    '<div class="muted">status ' + ago(r.updatedStatus) + ' · position ' + ago(r.updatedPosition) + '</div>' + trk + renderDiagnosticsRow() + renderPerimetersRow();
+    row('State', place) + row('Status', op, (!hib && r.interventionRequired) ? 'alert' : '') + fwRow + row('Battery', batt) + schedRow + row('Mowing', mow) + tgtRow + zoneLastRow +
+    (hib ? '' : '<div class="muted">status ' + ago(r.updatedStatus) + ' · position ' + ago(r.updatedPosition) + '</div>') + trk + renderDiagnosticsRow() + renderPerimetersRow();
   attachZonePanelHover();
   attachSchedPanelHover();
   attachMowFlashHover();
