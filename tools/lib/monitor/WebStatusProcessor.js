@@ -613,6 +613,10 @@ class WebStatusProcessor {
             };
             next();
         });
+        // Install metadata (manifest + icons) is mounted ahead of the auth gate: Android's WebAPK minting and the
+        // browser's manifest fetch can't present basic-auth credentials, and a gated manifest/icon degrades the
+        // install to a badged home-screen shortcut.
+        app.use('/pwa', express.static(path.join(__dirname, 'webstatus'), { setHeaders: (res, file) => file.endsWith('.json') && res.type('application/manifest+json') }));
         if (this.basicAuth)
             app.use((req, res, next) => {
                 if (this._authRequired(req)) this._basicAuthMiddleware(req, res, next);
@@ -1569,6 +1573,9 @@ class WebStatusProcessor {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stiga Robot — Live Status</title>
+<link rel="manifest" href="/pwa/manifest.json" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="/pwa/icon-192.png">
+<meta name="theme-color" content="#137333">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect y='21' width='32' height='11' fill='%23137333'/><path fill='%2334a853' d='M2 21 L3 11 L4 21 Z M6 21 L7 13 L8 21 Z M10 21 L11 10 L12 21 Z M13 21 L14 14 L15 21 Z M17 21 L18 9 L19 21 Z M21 21 L22 12 L23 21 Z M25 21 L26 11 L27 21 Z M29 21 L30 13 L31 21 Z'/></svg>">
 <style>${PAGE_CSS_OUT}</style>
 </head>
