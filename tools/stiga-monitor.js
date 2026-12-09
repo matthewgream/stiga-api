@@ -16,6 +16,8 @@ const InterceptProcessor = require('./lib/monitor/InterceptProcessor');
 const ListenProcessor = require('./lib/monitor/ListenProcessor');
 const MonitorProcessor = require('./lib/monitor/MonitorProcessor');
 const WebStatusProcessor = require('./lib/monitor/WebStatusProcessor');
+const PublishProcessor = require('./lib/monitor/PublishProcessor');
+const ReplayProcessor = require('./lib/monitor/ReplayProcessor');
 const RequestPoller = require('./lib/monitor/RequestPoller');
 
 // ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -50,6 +52,18 @@ function parseTimingLevels(timingString) {
             }
             return timing;
         }, {});
+}
+
+// Parse a --replay window "<from-iso>..[<to-iso>]". ISO timestamps are full of hyphens, so the range
+// separator is '..', not '-'. A missing end means "up to now".
+function parseReplayWindow(spec) {
+    const [fromRaw, toRaw] = String(spec).split('..');
+    const from = Date.parse((fromRaw || '').trim());
+    if (Number.isNaN(from)) throw new Error(`stiga-monitor: --replay: unparseable start time '${fromRaw}' (use ISO, e.g. 2026-07-15T09:00:00Z)`);
+    const to = toRaw && toRaw.trim() ? Date.parse(toRaw.trim()) : Date.now();
+    if (Number.isNaN(to)) throw new Error(`stiga-monitor: --replay: unparseable end time '${toRaw}' (use ISO, e.g. 2026-07-15T11:00:00Z)`);
+    if (to <= from) throw new Error('stiga-monitor: --replay: end time must be after start time');
+    return { from, to };
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -128,17 +142,46 @@ class StigaMonitor {
             this.displayLocal.updateStatus('intercept', `port:${port}`);
         }
 
+        // --capture writes the very database --replay reads; running both at once would corrupt the replay.
+        if (this.config.replay && this.config.capture) throw new Error('stiga-monitor: --capture cannot be combined with --replay (it would write the database being replayed)');
+
+        let webstatusProcessor;
         if (this.config.webstatus) {
             const port = typeof this.config.webstatus === 'number' ? this.config.webstatus : this.config.webstatus_port;
             const apiKey = this.config.apikey ?? mapsApiKey;
             if (!apiKey) throw new Error('stiga-monitor: --webstatus requires a Google Maps API key; provide --apikey=KEY or set mapsApiKey in stiga-config.js');
-            const { webstatus_auth: auth, webstatus_auth_scope: authScope, persist, persistDays } = this.config;
-            const webstatus = new WebStatusProcessor(this.connectionManager, { ...options, port, apiKey, username, password, auth, authScope, persist, persistDays, scheduleTimezone });
-            this.processors.push(webstatus);
-            this.displayLocal.updateStatus('webstatus', `port:${port}${auth ? ' auth' : ''}${persist ? ' persist' : ''}`);
+            const { webstatus_auth: auth, webstatus_auth_scope: authScope, persist, persistDays, replay } = this.config;
+            webstatusProcessor = new WebStatusProcessor(this.connectionManager, { ...options, port, apiKey, username, password, auth, authScope, persist, persistDays, scheduleTimezone, replay: Boolean(replay) });
+            this.processors.push(webstatusProcessor);
+            this.displayLocal.updateStatus('webstatus', `port:${port}${auth ? ' auth' : ''}${persist ? ' persist' : ''}${replay ? ' replay' : ''}`);
         }
 
-        await this.connectionManager.connect();
+        // MQTT publish bridge (to the house systems). Taps the webstatus summary, so it must come AFTER the
+        // webstatus processor in the list — WebStatusProcessor registers its 'message' listener in start(),
+        // and ours must fire after it so the state already reflects each message when we publish.
+        if (this.config.publish) {
+            if (!webstatusProcessor) throw new Error('stiga-monitor: --publish requires --webstatus (the bridge taps the webstatus summary stream)');
+            const broker = typeof this.config.publish === 'string' ? this.config.publish : undefined;
+            const publish = new PublishProcessor(this.connectionManager, { ...options, webstatus: webstatusProcessor, broker, topic: this.config.publishTopic, replay: Boolean(this.config.replay) });
+            this.processors.push(publish);
+            this.displayLocal.updateStatus('publish', `${broker || 'mqtt://localhost:1883'} ${this.config.publishTopic || 'stiga'}`);
+        }
+
+        // Replay must come LAST: it starts emitting captured messages, which only land where the webstatus and
+        // publish processors are already listening.
+        if (this.config.replay) {
+            const { from, to } = parseReplayWindow(this.config.replay);
+            const fast = Boolean(this.config.replayFast);
+            const speed = this.config.replaySpeed || (fast ? 100 : 1);
+            const maxGapMs = fast ? 500 : 10000;
+            const database = path.join(this.config.directory, typeof this.config.capture === 'string' ? this.config.capture : this.config.capture_db);
+            const replay = new ReplayProcessor(this.connectionManager, { ...options, database, from, to, speed, maxGapMs, loop: Boolean(this.config.replayLoop) });
+            this.processors.push(replay);
+            this.displayLocal.updateStatus('replay', `${speed}×${this.config.replayLoop ? ' loop' : ''}`);
+        }
+
+        // In replay there is no live broker: messages come from the capture database via ReplayProcessor.
+        if (!this.config.replay) await this.connectionManager.connect();
 
         for (const processor of this.processors) await processor.start();
     }
@@ -179,6 +222,18 @@ Processor Options:
   --persist-days=N             Crumb retention in days (default 14, only with --persist)
   --mqtt-broker=id             Override MQTT broker suffix (e.g. broker, broker1, broker2)
 
+MQTT Bridge (to the house systems — huuscon/huusmon):
+  --publish[=mqtt://host:port] Mirror the live state to MQTT (default broker mqtt://localhost:1883).
+                               Publishes stiga/state (retained), stiga/status, stiga/events; accepts
+                               commands on stiga/request. Requires --webstatus (taps its summary).
+  --publish-topic=name         Base MQTT topic (default: stiga)
+  --replay=<from>..[<to>]      Drive everything from captured messages instead of a live broker, for
+                               testing consumers. ISO times, '..' separator, end optional (=now):
+                               --replay=2026-07-15T09:00:00Z..2026-07-15T11:00:00Z
+  --replay-speed=N             Replay speed multiplier (1 = real time; default 1, or 100 with --replay-fast)
+  --replay-fast                Shorthand for a fast replay (100× with gaps capped at 0.5s)
+  --replay-loop                Loop the replay window forever
+
 Configuration:
   --directory=dir              Data directory (default: '/opt/stiga-api/data')
   --mac_device=MAC             Device MAC address (default: D0:EF:76:64:32:BA)
@@ -199,6 +254,8 @@ Examples:
   stiga-monitor --webstatus --apikey=KEY --persist --persist-days=30
   stiga-monitor --webstatus --apikey=KEY --persist=/var/lib/stiga
   stiga-monitor --monitor --timing-levels-undocked=status:10s,version:20m,settings:5m
+  stiga-monitor --webstatus --apikey=KEY --publish                     (live → mqtt://localhost:1883 stiga/#)
+  stiga-monitor --webstatus=3002 --apikey=KEY --publish --replay=2026-07-15T09:00:00Z..2026-07-15T11:00:00Z --replay-fast
   stiga-monitor --connect
 `);
 }
@@ -241,6 +298,28 @@ function parseArgs() {
                     break;
                 case 'mqtt-broker':
                     config.mqttBroker = value;
+                    break;
+                case 'publish':
+                    config.publish = value || true; // value = broker URL (mqtt://host:port); else mqtt://localhost:1883
+                    break;
+                case 'publish-topic':
+                    config.publishTopic = value; // base MQTT topic (default: stiga)
+                    break;
+                case 'replay':
+                    if (!value) {
+                        console.error('--replay needs a window, e.g. --replay=2026-07-15T09:00:00Z..2026-07-15T11:00:00Z (end optional)');
+                        process.exit(1);
+                    }
+                    config.replay = value;
+                    break;
+                case 'replay-speed':
+                    config.replaySpeed = Number.parseFloat(value);
+                    break;
+                case 'replay-fast':
+                    config.replayFast = true;
+                    break;
+                case 'replay-loop':
+                    config.replayLoop = true;
                     break;
                 case 'listen':
                     config.listen = value || true;
@@ -285,7 +364,7 @@ function parseArgs() {
                     process.exit(1);
             }
         });
-    if (!config.connect && !config.capture && !config.intercept && !config.listen && !config.monitor && !config.webstatus) {
+    if (!config.connect && !config.capture && !config.intercept && !config.listen && !config.monitor && !config.webstatus && !config.publish && !config.replay) {
         displayHelp();
         process.exit(1);
     }

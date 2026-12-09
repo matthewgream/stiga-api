@@ -519,6 +519,11 @@ class WebStatusProcessor {
         this.hibernateTimer = undefined;
         this.poller = options.poller;
 
+        // Replay mode (driven by ReplayProcessor from capture.db, not a live broker): skip all cloud
+        // calls (perimeters/notifications/hibernation) so the published state reflects ONLY the replayed
+        // MQTT — otherwise the live cloud hibernation flag would clobber a replayed mowing session.
+        this.replay = options.replay === true;
+
         // crumb cache: always on (in-memory). Persistence to disk is opt-in via --persist; when
         // enabled the cache survives restarts and is pruned to persistDays of history.
         this.persistEnabled = Boolean(options.persist);
@@ -655,12 +660,15 @@ class WebStatusProcessor {
             this.logger(`WebStatus: persistence ON (dir=${this.persistDir}, crumbs=${this.persistDays}d, zones=${this.zoneCompletionDays}d)`);
         }
 
-        this._loadPerimeters()
-            .then(() => {
-                this._startNotificationPoll();
-                this._startHibernatePoll();
-            })
-            .catch((e) => this.logger(`WebStatus: cloud features unavailable (${e.message})`));
+        if (this.replay)
+            this.logger('WebStatus: replay mode — cloud features (perimeters, notifications, hibernation) disabled; state follows the replayed capture only');
+        else
+            this._loadPerimeters()
+                .then(() => {
+                    this._startNotificationPoll();
+                    this._startHibernatePoll();
+                })
+                .catch((e) => this.logger(`WebStatus: cloud features unavailable (${e.message})`));
 
         this.logger(`WebStatus started on port ${this.port}`);
     }
@@ -729,60 +737,56 @@ class WebStatusProcessor {
     // is published directly on the shared MQTT connection (same path RequestPoller uses for
     // its own commands). Fire-and-forget — the robot's next STATUS will reflect the new state.
     _handleCommandPost(req, res) {
-        const name = (req.params.name || '').toLowerCase();
-        // Schedule on/off is a write that must resend the FULL current schedule (time blocks preserved)
-        // with only [1] flipped — exactly what the app sends. Handled specially (see _handleScheduleToggle).
-        if (name === 'schedule-on' || name === 'schedule-off') {
-            this._handleScheduleToggle(name === 'schedule-on', res);
-            return;
-        }
+        const result = this.executeRobotCommand(req.params.name, { zone: req.query.zone });
+        if (result.ok) res.json({ ok: true, command: result.command, ...(result.enabled === undefined ? {} : { enabled: result.enabled }) });
+        else res.status(result.status || 400).json({ ok: false, error: result.error });
+    }
+
+    // Dispatch an active robot command by its kiosk/MQTT name. Pure logic shared by the HTTP
+    // /api/command endpoint (_handleCommandPost) and the MQTT request channel (PublishProcessor) — it
+    // returns a plain result ({ ok, command?, enabled?, error?, status? }, where `status` is the HTTP
+    // code the REST wrapper should use) instead of touching the response. Fire-and-forget: the robot's
+    // next STATUS reflects the change. Names: start, stop, home, reset-error, boot, force-cut (zone),
+    // force-border-cut (zone), schedule-on, schedule-off.
+    executeRobotCommand(name, options = {}) {
+        name = (name || '').toLowerCase();
+        // Schedule on/off must resend the FULL current schedule (time blocks preserved) with only [1]
+        // flipped — exactly what the app sends. Handled by setScheduleEnabled.
+        if (name === 'schedule-on' || name === 'schedule-off') return this.setScheduleEnabled(name === 'schedule-on');
         const simple = { 'start': 'START', 'stop': 'STOP', 'home': 'GO_HOME', 'reset-error': 'RESET_ERROR', 'boot': 'BOOT' };
         const zoned = { 'force-cut': 'FORCE_CUT', 'force-border-cut': 'FORCE_BORDER_CUT' };
         const id = simple[name] || zoned[name];
-        if (!id) {
-            res.status(400).json({ ok: false, error: `unknown command '${req.params.name}'` });
-            return;
-        }
+        if (!id) return { ok: false, status: 400, error: `unknown command '${name}'` };
         let params;
         if (zoned[name]) {
-            const zone = Number.parseInt(req.query.zone, 10);
-            if (!Number.isInteger(zone) || zone < 1) {
-                res.status(400).json({ ok: false, error: 'force-cut requires a valid zone' });
-                return;
-            }
+            const zone = Number.parseInt(options.zone, 10);
+            if (!Number.isInteger(zone) || zone < 1) return { ok: false, status: 400, error: `${name} requires a valid zone` };
             params = elements.encodeRobotForceCut(zone);
         }
-        if (!this.connection.isConnected()) {
-            res.status(503).json({ ok: false, error: 'MQTT not connected' });
-            return;
-        }
+        if (!this.connection.isConnected()) return { ok: false, status: 503, error: 'MQTT not connected' };
         try {
             this.connection.publish(`${this.connection.getRobotMac()}/CMD_ROBOT`, elements.encodeRobotCommand(elements.ROBOT_COMMAND_IDS[id], params), { qos: 2 });
-            this.logger(`WebStatus: command ${id} dispatched${params ? ' (zone ' + req.query.zone + ')' : ''}`);
-            res.json({ ok: true, command: id });
+            this.logger(`WebStatus: command ${id} dispatched${params ? ' (zone ' + options.zone + ')' : ''}`);
+            return { ok: true, command: id };
         } catch (e) {
-            res.status(500).json({ ok: false, error: e.message });
+            return { ok: false, status: 500, error: e.message };
         }
     }
+
     // Enable/disable scheduled mowing: resend the robot's last-reported schedule (its time blocks, stashed
     // in _handleRobotSchedule) via SCHEDULING_SETTINGS_UPDATE (cmd 20) with [1] flipped — never a flag-only
-    // update, which could wipe the blocks. Byte-identical to what the app sends.
-    _handleScheduleToggle(enabled, res) {
-        if (!this.connection.isConnected()) {
-            res.status(503).json({ ok: false, error: 'MQTT not connected' });
-            return;
-        }
-        if (this.scheduleBlocks === undefined) {
-            res.status(409).json({ ok: false, error: 'no schedule received from robot yet' });
-            return;
-        }
+    // update, which could wipe the blocks. Byte-identical to what the app sends. Returns a plain result
+    // (see executeRobotCommand).
+    setScheduleEnabled(enabled) {
+        if (!this.connection.isConnected()) return { ok: false, status: 503, error: 'MQTT not connected' };
+        if (this.scheduleBlocks === undefined) return { ok: false, status: 409, error: 'no schedule received from robot yet' };
         try {
             const params = { 1: enabled ? 1 : 0, 2: Buffer.from(this.scheduleBlocks, 'hex'), 4: 0 };
             this.connection.publish(`${this.connection.getRobotMac()}/CMD_ROBOT`, elements.encodeRobotCommand(elements.ROBOT_COMMAND_IDS.SCHEDULING_SETTINGS_UPDATE, params), { qos: 2 });
             this.logger(`WebStatus: schedule ${enabled ? 'enabled' : 'disabled'}`);
-            res.json({ ok: true, command: 'SCHEDULING_SETTINGS_UPDATE', enabled });
+            return { ok: true, command: 'SCHEDULING_SETTINGS_UPDATE', enabled };
         } catch (e) {
-            res.status(500).json({ ok: false, error: e.message });
+            return { ok: false, status: 500, error: e.message };
         }
     }
 
@@ -1361,6 +1365,10 @@ class WebStatusProcessor {
         // Winter hibernation (cloud flag) trumps the stale MQTT view: the robot is offline, not active or
         // errored, and its last status/position are last-known rather than current.
         const hibernated = Boolean(r.hibernated);
+        // The base station reports independently of the robot — it keeps publishing LOG/STATUS even while the
+        // robot is hibernated/offline — so its liveness is its own freshness, NOT gated by hibernation.
+        const baseStamp = b.updatedStatus ? Date.parse(b.updatedStatus) : 0;
+        const baseOnline = baseStamp > 0 && now - baseStamp < SUMMARY_STALE_MS;
         const active = !hibernated && ['MOWING', 'CUTTING_BORDER', 'REACHING_FIRST_POINT', 'NAVIGATING_TO_AREA', 'PLANNING_ONGOING', 'GOING_HOME'].includes(type);
         const errored = !hibernated && (type === 'ERROR' || type === 'BLOCKED' || type === 'LID_OPEN' || Boolean(r.interventionRequired) || /error|fault|stuck|blocked|fail|trapped/iu.test(r.statusText || ''));
         return {
@@ -1398,6 +1406,12 @@ class WebStatusProcessor {
             },
             base: {
                 mac: b.mac ?? null,
+                online: baseOnline,
+                status: b.status?.type ?? null,
+                status_value: b.status?.value ?? null,
+                status_detail: b.status?.detail ?? null,
+                status_flag: b.status?.flag ?? null,
+                led: b.status?.led ?? null,
                 latitude: b.latitude ?? null,
                 longitude: b.longitude ?? null,
                 satellites: b.location?.satellites ?? null,
